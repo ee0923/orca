@@ -1,0 +1,76 @@
+name: Build Orca Android
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: orca-android-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      EXPO_NO_TELEMETRY: '1'
+      EXPO_NO_DOCTOR: '1'
+      DO_NOT_TRACK: '1'
+      HUSKY: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Fetch pinned source
+        run: |
+          set -euo pipefail
+          ref=$(node -p 'require("./sources.lock.json").ref')
+          sha=$(node -p 'require("./sources.lock.json").commit')
+          git -c core.autocrlf=false clone --depth 1 --branch "$ref" https://github.com/stablyai/orca.git source
+          test "$(git -C source rev-parse HEAD)" = "$sha"
+          touch source/.git/orca-android
+      - name: Apply and verify private customization
+        env:
+          CUSTOMIZE_SCRIPT: ${{ secrets.CUSTOMIZE_SCRIPT }}
+        run: |
+          if ! bash prepare.sh >"$RUNNER_TEMP/customize.log" 2>&1; then
+            echo 'Private Android customization or routing tests failed' >&2
+            exit 1
+          fi
+      - name: Install locked dependencies
+        working-directory: source/mobile
+        run: |
+          corepack enable pnpm
+          NODE_ENV=development pnpm install --frozen-lockfile --reporter append-only
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'cmake;3.22.1' 'platforms;android-36' 'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;27.1.12297006'
+      - name: Assemble unsigned arm64 release
+        run: |
+          set -euo pipefail
+          python3 verify.py
+          export PATH="$JAVA_HOME/bin:$PATH"
+          export ORCA_WORK_DIR="$PWD/source"
+          if ! bash source/.git/assemble.sh >"$RUNNER_TEMP/gradle.log" 2>&1; then
+            grep -E '^> Task :[a-zA-Z0-9:_-]+ FAILED$' "$RUNNER_TEMP/gradle.log" || true
+            exit 1
+          fi
+      - name: Seal APK for the local signer
+        run: |
+          set -euo pipefail
+          apk=source/mobile/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          test -s "$apk"
+          openssl cms -encrypt -binary -aes-256-gcm -outform DER -in "$apk" -out android.cms source/.git/transport.crt
+          sha256sum android.cms > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: orca-android-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            android.cms
+            SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
